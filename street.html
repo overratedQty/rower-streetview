@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Row through Street View</title>
+<style>
+  html,body{height:100%;margin:0;background:#000;color:#fff;font:15px system-ui,sans-serif}
+  #pano{position:absolute;inset:0}
+  #hud{position:absolute;left:0;right:0;bottom:0;display:flex;gap:8px;flex-wrap:wrap;justify-content:center;padding:8px;background:linear-gradient(transparent,rgba(0,0,0,.8));pointer-events:none}
+  .s{background:rgba(0,0,0,.55);border-radius:10px;padding:6px 12px;text-align:center;min-width:70px}
+  .s b{display:block;font-size:22px}
+  .s span{font-size:11px;opacity:.7}
+  #panel{position:absolute;inset:0;background:#111e;display:flex;flex-direction:column;gap:10px;padding:16px;overflow:auto}
+  #panel.hide{display:none}
+  input[type=text],input[type=number]{font-size:16px;padding:8px;border-radius:6px;border:1px solid #555;background:#222;color:#fff;width:100%;box-sizing:border-box}
+  button{font-size:16px;padding:10px 14px;border:0;border-radius:8px;background:#2d6cdf;color:#fff}
+  button.sec{background:#444}
+  #menu{position:absolute;top:8px;right:8px;z-index:5}
+  #msg{font-size:13px;opacity:.8}
+</style>
+</head>
+<body>
+<div id="pano"></div>
+<button id="menu" class="sec">Menu</button>
+<div id="hud">
+  <div class="s"><b id="hTime">0:00</b><span>time</span></div>
+  <div class="s"><b id="hDist">0.00</b><span>km</span></div>
+  <div class="s"><b id="hRate">0</b><span>spm</span></div>
+  <div class="s"><b id="hPace">--</b><span>/500 m</span></div>
+  <div class="s"><b id="hPow">0</b><span>watts</span></div>
+  <div class="s"><b id="hKcal">0</b><span>kcal</span></div>
+</div>
+
+<div id="panel">
+  <h3>Row through Street View</h3>
+  <label>Google Maps API key (Maps JavaScript API enabled; stored only in this browser)
+    <input type="text" id="key" autocomplete="off"></label>
+  <label>Speed multiplier (1 = real rowing speed; higher feels faster on Street View)
+    <input type="number" id="mult" value="2" min="0.5" max="10" step="0.5"></label>
+  <label><input type="checkbox" id="sim"> Simulate rowing (test without the machine)</label>
+  <div>
+    <button id="btnConnect">Connect rower</button>
+    <button id="btnStart" class="sec">New random place</button>
+    <button id="btnHide" class="sec">Close menu</button>
+  </div>
+  <div id="msg"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const msg = s => { $('msg').textContent = s; console.log(s); };
+const store = { get:k=>{try{return localStorage.getItem(k)||''}catch(e){return ''}}, set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}} };
+$('key').value = store.get('gmkey');
+$('mult').value = store.get('mult') || 2;
+$('menu').onclick = () => $('panel').classList.remove('hide');
+$('btnHide').onclick = () => $('panel').classList.add('hide');
+
+// ---------- rowing state ----------
+const S = { elapsed:0, rate:0, strokes:0, pace:0, power:0, kcal:0, dist:0, lastT:0, lastElapsed:null, pending:0 };
+
+function resetSession(){ S.dist=0; S.pending=0; S.lastT=0; S.lastElapsed=null; }
+
+function onRower(r){
+  const now = performance.now();
+  if (r.elapsedS !== undefined) {
+    if (S.lastElapsed !== null && r.elapsedS < S.lastElapsed - 2) { newPlace(); } // machine reset = new session
+    S.lastElapsed = r.elapsedS;
+    S.elapsed = r.elapsedS;
+  }
+  S.rate = r.strokeRate ?? 0;
+  S.pace = r.paceSecPer500 ?? 0;
+  S.power = r.powerW ?? 0;
+  S.kcal = r.energyKcal ?? S.kcal;
+  // The machine's own distance counter did not match elapsed time (looks like an odometer),
+  // so integrate the session distance from instantaneous pace instead.
+  if (S.lastT) {
+    const dt = Math.min((now - S.lastT) / 1000, 2);
+    if (S.pace > 0 && S.pace < 1200 && S.rate > 0) {
+      const d = (500 / S.pace) * dt;
+      S.dist += d; S.pending += d * parseFloat($('mult').value || 1);
+    }
+  }
+  S.lastT = now;
+  hud();
+  advance();
+}
+
+function fmt(sec){ sec=Math.round(sec); return Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0'); }
+function hud(){
+  $('hTime').textContent = fmt(S.elapsed);
+  $('hDist').textContent = (S.dist/1000).toFixed(2);
+  $('hRate').textContent = Math.round(S.rate);
+  $('hPace').textContent = S.pace ? fmt(S.pace) : '--';
+  $('hPow').textContent = S.power;
+  $('hKcal').textContent = S.kcal;
+}
+
+// ---------- FTMS Rower Data (0x2AD1) ----------
+function parseRower(dv){
+  let o=0; const f=dv.getUint16(o,true); o+=2; const r={};
+  if(!(f&1)){ r.strokeRate=dv.getUint8(o)/2; o+=1; r.strokeCount=dv.getUint16(o,true); o+=2; }
+  if(f&2){ o+=1; }
+  if(f&4){ r.distanceM=dv.getUint8(o)|dv.getUint8(o+1)<<8|dv.getUint8(o+2)<<16; o+=3; }
+  if(f&8){ r.paceSecPer500=dv.getUint16(o,true); o+=2; }
+  if(f&16){ o+=2; }
+  if(f&32){ r.powerW=dv.getInt16(o,true); o+=2; }
+  if(f&64){ o+=2; }
+  if(f&128){ o+=2; }
+  if(f&256){ r.energyKcal=dv.getUint16(o,true); o+=5; }
+  if(f&512){ r.hr=dv.getUint8(o); o+=1; }
+  if(f&1024){ o+=1; }
+  if(f&2048){ r.elapsedS=dv.getUint16(o,true); o+=2; }
+  return r;
+}
+
+$('btnConnect').onclick = async () => {
+  if(!navigator.bluetooth){ msg('Web Bluetooth unavailable: use Chrome on Android over https.'); return; }
+  try{
+    const dev = await navigator.bluetooth.requestDevice({acceptAllDevices:true, optionalServices:[0x1826]});
+    const srv = await dev.gatt.connect();
+    const svc = await srv.getPrimaryService(0x1826);
+    const ch = await svc.getCharacteristic(0x2ad1);
+    await ch.startNotifications();
+    ch.addEventListener('characteristicvaluechanged', e => onRower(parseRower(e.target.value)));
+    dev.addEventListener('gattserverdisconnected', () => msg('Rower disconnected.'));
+    msg('Connected to '+(dev.name||'rower')+'. Start rowing.');
+    $('panel').classList.add('hide');
+    if(!pano) newPlace();
+  }catch(e){ msg('Bluetooth error: '+e); }
+};
+
+// ---------- simulator ----------
+let simTimer=null, simStart=0;
+$('sim').onchange = () => {
+  clearInterval(simTimer);
+  if($('sim').checked){
+    simStart=performance.now(); resetSession();
+    simTimer=setInterval(()=>{
+      const t=(performance.now()-simStart)/1000;
+      onRower({strokeRate:24, paceSecPer500:120+10*Math.sin(t/5), powerW:150, energyKcal:Math.floor(t/6), elapsedS:Math.floor(t)});
+    },250);
+    if(!pano) newPlace();
+  }
+};
+
+// ---------- Street View ----------
+let pano=null, svc=null, cur=null, prevId=null, heading=0, busy=false;
+
+function loadMaps(){
+  return new Promise((res,rej)=>{
+    if(window.google&&google.maps) return res();
+    const key=$('key').value.trim();
+    if(!key) return rej(new Error('Enter a Google Maps API key in the menu.'));
+    store.set('gmkey',key);
+    window.__mapsReady=()=>res();
+    const s=document.createElement('script');
+    s.src='https://maps.googleapis.com/maps/api/js?key='+encodeURIComponent(key)+'&v=weekly&callback=__mapsReady';
+    s.onerror=()=>rej(new Error('Failed to load Google Maps.'));
+    document.head.appendChild(s);
+  });
+}
+
+// Curated cities: random world points mostly have no coverage.
+const PLACES = [[48.8566,2.3522],[51.5074,-0.1278],[40.7128,-74.006],[35.6762,139.6503],[-33.8688,151.2093],
+ [41.9028,12.4964],[52.52,13.405],[37.7749,-122.4194],[-34.6037,-58.3816],[55.7558,37.6173],[45.4642,9.19],
+ [41.3851,2.1734],[59.3293,18.0686],[47.3769,8.5417],[43.6532,-79.3832],[-22.9068,-43.1729],[1.3521,103.8198],
+ [31.7683,35.2137],[32.0853,34.7818],[38.7223,-9.1393],[50.0755,14.4378],[60.1699,24.9384],[-41.2865,174.7762],
+ [49.2827,-123.1207],[19.4326,-99.1332],[25.2048,55.2708],[37.5665,126.978],[13.7563,100.5018],[64.1466,-21.9426],[46.2044,6.1432]];
+
+function haversine(a,b){
+  const R=6371000, rad=Math.PI/180;
+  const dLat=(b.lat()-a.lat())*rad, dLng=(b.lng()-a.lng())*rad;
+  const x=Math.sin(dLat/2)**2+Math.cos(a.lat()*rad)*Math.cos(b.lat()*rad)*Math.sin(dLng/2)**2;
+  return 2*R*Math.asin(Math.sqrt(x));
+}
+const angDiff=(a,b)=>Math.abs(((a-b+540)%360)-180);
+
+async function newPlace(){
+  if(busy) return; busy=true;
+  try{
+    await loadMaps();
+    svc = svc || new google.maps.StreetViewService();
+    for(let i=0;i<25;i++){
+      const [la,lo]=PLACES[Math.floor(Math.random()*PLACES.length)];
+      const loc={lat:la+(Math.random()-.5)*.15, lng:lo+(Math.random()-.5)*.2};
+      const data = await new Promise(r=>svc.getPanorama({location:loc,radius:2000,source:google.maps.StreetViewSource.OUTDOOR,preference:google.maps.StreetViewPreference.NEAREST},(d,s)=>r(s==='OK'?d:null)));
+      if(data && data.links && data.links.length){
+        cur=data; prevId=null; heading=data.links[0].heading; resetSession(); S.dist=0;
+        if(!pano){
+          pano=new google.maps.StreetViewPanorama($('pano'),{pano:data.location.pano,pov:{heading,pitch:0},
+            disableDefaultUI:true,linksControl:false,clickToGo:false,scrollwheel:false,addressControl:false,showRoadLabels:false});
+        } else { pano.setPano(data.location.pano); pano.setPov({heading,pitch:0}); }
+        msg(data.location.description||'New place loaded.');
+        break;
+      }
+    }
+  }catch(e){ msg(String(e.message||e)); $('panel').classList.remove('hide'); }
+  busy=false;
+}
+$('btnStart').onclick = () => { newPlace(); $('panel').classList.add('hide'); };
+
+// Move to the next panorama once enough distance has accumulated.
+async function advance(){
+  if(!pano||!cur||busy) return;
+  const links=cur.links||[];
+  if(!links.length) return;
+  // pick link closest to the current heading; avoid the pano we just came from unless it's a dead end
+  let cands=links.filter(l=>l.pano!==prevId); if(!cands.length) cands=links;
+  cands.sort((a,b)=>angDiff(a.heading,heading)-angDiff(b.heading,heading));
+  const next=cands[0];
+  const here=cur.location.latLng;
+  // panorama spacing is ~10 m; use a fixed 10 m if the next position is unknown
+  const need=10;
+  if(S.pending<need) return;
+  busy=true;
+  const nd = await new Promise(r=>svc.getPanorama({pano:next.pano},(d,s)=>r(s==='OK'?d:null)));
+  busy=false;
+  if(!nd) { prevId=cur.location.pano; return; }
+  const gap=Math.max(3,haversine(here,nd.location.latLng));
+  S.pending=Math.max(0,S.pending-gap);
+  prevId=cur.location.pano; cur=nd; heading=next.heading;
+  pano.setPano(nd.location.pano);
+  pano.setPov({heading,pitch:0});
+}
+hud();
+</script>
+</body>
+</html>

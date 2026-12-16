@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rower BLE probe</title>
+<style>
+  body{font:15px system-ui,sans-serif;margin:12px;background:#111;color:#eee}
+  button{font-size:16px;padding:10px 14px;margin:4px 4px 8px 0;border:0;border-radius:8px;background:#2d6cdf;color:#fff}
+  button.sec{background:#444}
+  #log{white-space:pre-wrap;word-break:break-all;font:12px ui-monospace,monospace;background:#000;padding:8px;border-radius:8px;min-height:240px}
+  #live{font-size:18px;margin:8px 0}
+</style>
+</head>
+<body>
+<h3>Rower BLE probe</h3>
+<p>Wake the rower (pull the handle), tap Connect, pick it in the list, then row slowly.</p>
+<button id="go">Connect</button>
+<button id="copy" class="sec">Copy log</button>
+<div id="live"></div>
+<div id="log"></div>
+<script>
+const $ = id => document.getElementById(id);
+const logEl = $('log');
+const t0 = Date.now();
+function log(s){ logEl.textContent += ((Date.now()-t0)/1000).toFixed(1).padStart(6) + '  ' + s + '\n'; }
+const hex = dv => [...new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength)].map(b=>b.toString(16).padStart(2,'0')).join(' ');
+
+// Web Bluetooth only exposes services listed here; unknown vendor UUIDs must be added.
+const SERVICES = [0x1800,0x1801,0x180a,0x180f,0x180d,0x1816,0x1818,0x1826,
+  0xfff0,0xffe0,0xffb0,0xfee7,0xfe00,0xfd00,0xffc0,0xffd0,0xfff6,0xfff3,0xff00,
+  '6e400001-b5a3-f393-e0a9-e50e24dcca9e','0000fff0-0000-1000-8000-00805f9b34fb'];
+
+// FTMS Rower Data (0x2AD1)
+function parseRower(dv){
+  let o=0; const flags=dv.getUint16(o,true); o+=2; const r={};
+  if(!(flags&1)){ r.strokeRate=dv.getUint8(o)/2; o+=1; r.strokeCount=dv.getUint16(o,true); o+=2; }
+  if(flags&2){ r.avgStrokeRate=dv.getUint8(o)/2; o+=1; }
+  if(flags&4){ r.distanceM=dv.getUint8(o)|dv.getUint8(o+1)<<8|dv.getUint8(o+2)<<16; o+=3; }
+  if(flags&8){ r.paceSecPer500=dv.getUint16(o,true); o+=2; }
+  if(flags&16){ o+=2; }
+  if(flags&32){ r.powerW=dv.getInt16(o,true); o+=2; }
+  if(flags&64){ o+=2; }
+  if(flags&128){ r.resistance=dv.getInt16(o,true); o+=2; }
+  if(flags&256){ r.energyKcal=dv.getUint16(o,true); o+=5; }
+  if(flags&512){ r.hr=dv.getUint8(o); o+=1; }
+  if(flags&1024){ o+=1; }
+  if(flags&2048){ r.elapsedS=dv.getUint16(o,true); o+=2; }
+  return r;
+}
+
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(logEl.textContent); log('log copied'); }
+  catch(e){ log('copy failed: '+e); }
+};
+
+$('go').onclick = async () => {
+  if(!navigator.bluetooth){ log('Web Bluetooth not available. Use Chrome on Android over https.'); return; }
+  try{
+    const dev = await navigator.bluetooth.requestDevice({acceptAllDevices:true, optionalServices:SERVICES});
+    log('device: '+(dev.name||'(no name)')+'  id='+dev.id);
+    const server = await dev.gatt.connect();
+    const services = await server.getPrimaryServices();
+    log('services visible: '+services.length);
+    for(const s of services){
+      log('SERVICE '+s.uuid);
+      let chars=[];
+      try{ chars = await s.getCharacteristics(); }catch(e){ log('  chars error: '+e); }
+      for(const c of chars){
+        const p = Object.keys(c.properties).filter(k=>c.properties[k]).join(',');
+        log('  CHAR '+c.uuid+'  ['+p+']');
+        if(c.properties.read){
+          try{ log('    read: '+hex(await c.readValue())); }catch(e){}
+        }
+        if(c.properties.notify){
+          try{
+            await c.startNotifications();
+            c.addEventListener('characteristicvaluechanged', ev=>{
+              const dv = ev.target.value;
+              let extra='';
+              if(c.uuid.startsWith('00002ad1')){ const r=parseRower(dv); extra='  '+JSON.stringify(r); $('live').textContent=JSON.stringify(r); }
+              log('N '+c.uuid.slice(4,8)+' '+hex(dv)+extra);
+            });
+          }catch(e){ log('    notify failed: '+e); }
+        }
+      }
+    }
+    if(!services.length) log('No allowed services exposed. The rower may use a vendor UUID not in SERVICES; check nRF Connect for it.');
+    log('Now row. Notifications will appear below.');
+    dev.addEventListener('gattserverdisconnected', ()=>log('disconnected'));
+  }catch(e){ log('error: '+e); }
+};
+</script>
+</body>
+</html>
