@@ -59,7 +59,15 @@
 const $ = id => document.getElementById(id);
 const msg = s => { $('msg').textContent = s; console.log(s); };
 const store = { get:k=>{try{return localStorage.getItem(k)||''}catch(e){return ''}}, set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}} };
-$('list').value = store.get('vlist');
+// Starter list (all returned YouTube embed data, so embedding is allowed). Speeds are km/h filming speed.
+const DEFAULT_LIST = [
+  'https://www.youtube.com/watch?v=9V9VCSs8c1M, 5   # Manhattan day to night, 2 h',
+  'https://www.youtube.com/watch?v=27Pv4Cg4EV4, 5   # Manhattan, 8 h',
+  'https://www.youtube.com/watch?v=P_bbpWu7jMk, 5   # Singapore, 2 h',
+  'https://www.youtube.com/watch?v=uL6z9v7Cf9Y, 5   # Amsterdam, Prowalk Tours',
+  'https://www.youtube.com/watch?v=hUnCa6ZYKQI, 5   # Seaside Heights boardwalk'
+].join('\n');
+$('list').value = store.get('vlist') || DEFAULT_LIST;
 $('film').value = store.get('vfilm') || 5;
 $('mult').value = store.get('vmult') || 1;
 $('menu').onclick = () => $('panel').classList.remove('hide');
