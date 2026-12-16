@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Row through a video</title>
+<style>
+  html,body{height:100%;margin:0;background:#000;color:#fff;font:15px system-ui,sans-serif}
+  #wrap{position:absolute;inset:0}
+  #player{width:100%;height:100%;pointer-events:none} /* no accidental taps on the video */
+  #hud{position:absolute;left:0;right:0;bottom:0;display:flex;gap:8px;flex-wrap:wrap;justify-content:center;padding:8px;background:linear-gradient(transparent,rgba(0,0,0,.8));pointer-events:none}
+  .s{background:rgba(0,0,0,.55);border-radius:10px;padding:6px 12px;text-align:center;min-width:70px}
+  .s b{display:block;font-size:22px}
+  .s span{font-size:11px;opacity:.7}
+  #panel{position:absolute;inset:0;background:#111e;display:flex;flex-direction:column;gap:10px;padding:16px;overflow:auto;z-index:6}
+  #panel.hide{display:none}
+  textarea,input[type=number]{font-size:14px;padding:8px;border-radius:6px;border:1px solid #555;background:#222;color:#fff;width:100%;box-sizing:border-box}
+  textarea{height:140px;font-family:ui-monospace,monospace}
+  button{font-size:16px;padding:10px 14px;border:0;border-radius:8px;background:#2d6cdf;color:#fff}
+  button.sec{background:#444}
+  #menu{position:absolute;top:8px;right:8px;z-index:5}
+  #msg{font-size:13px;opacity:.85}
+  #paused{position:absolute;top:50%;left:0;right:0;text-align:center;font-size:28px;text-shadow:0 0 8px #000;display:none;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="wrap"><div id="player"></div></div>
+<div id="paused">Row to move</div>
+<button id="menu" class="sec">Menu</button>
+<div id="hud">
+  <div class="s"><b id="hTime">0:00</b><span>time</span></div>
+  <div class="s"><b id="hDist">0.00</b><span>km</span></div>
+  <div class="s"><b id="hRate">0</b><span>spm</span></div>
+  <div class="s"><b id="hPace">--</b><span>/500 m</span></div>
+  <div class="s"><b id="hPow">0</b><span>watts</span></div>
+  <div class="s"><b id="hKcal">0</b><span>kcal</span></div>
+  <div class="s"><b id="hVid">--</b><span>video speed</span></div>
+</div>
+
+<div id="panel">
+  <h3>Row through a video</h3>
+  <label>YouTube videos, one per line: <code>link, filming speed in km/h</code> (speed optional, default below).
+    Pick long, continuous videos with no cuts (walking tours, cycling POV).
+    <textarea id="list" placeholder="https://www.youtube.com/watch?v=XXXXXXXXXXX, 5&#10;https://youtu.be/YYYYYYYYYYY, 18"></textarea></label>
+  <label>Default filming speed (km/h): walking about 5, cycling about 15-20
+    <input type="number" id="film" value="5" min="1" max="60" step="1"></label>
+  <label>Rowing speed multiplier (1 = your real speed; higher makes the video go faster)
+    <input type="number" id="mult" value="1" min="0.5" max="10" step="0.5"></label>
+  <label><input type="checkbox" id="sim"> Simulate rowing (test without the machine)</label>
+  <div>
+    <button id="btnConnect">Connect rower</button>
+    <button id="btnNew" class="sec">New random video</button>
+    <button id="btnHide" class="sec">Close menu</button>
+  </div>
+  <div id="msg"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const msg = s => { $('msg').textContent = s; console.log(s); };
+const store = { get:k=>{try{return localStorage.getItem(k)||''}catch(e){return ''}}, set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}} };
+$('list').value = store.get('vlist');
+$('film').value = store.get('vfilm') || 5;
+$('mult').value = store.get('vmult') || 1;
+$('menu').onclick = () => $('panel').classList.remove('hide');
+$('btnHide').onclick = () => $('panel').classList.add('hide');
+
+// ---------- video list ----------
+function parseId(s){
+  s = s.trim();
+  if (/^[\w-]{11}$/.test(s)) return s;
+  const m = s.match(/(?:v=|youtu\.be\/|embed\/|shorts\/|live\/)([\w-]{11})/);
+  return m ? m[1] : null;
+}
+function getList(){
+  const def = parseFloat($('film').value) || 5;
+  return $('list').value.split('\n').map(l=>{
+    const parts = l.split(',');
+    const id = parseId(parts[0] || '');
+    if(!id) return null;
+    const kmh = parseFloat(parts[1]) || def;
+    return { id, ms: kmh/3.6 };
+  }).filter(Boolean);
+}
+function saveSettings(){ store.set('vlist',$('list').value); store.set('vfilm',$('film').value); store.set('vmult',$('mult').value); }
+
+// ---------- rowing state ----------
+const S = { elapsed:0, rate:0, pace:0, power:0, kcal:0, dist:0, lastT:0, lastElapsed:null, lastMove:0 };
+function fmt(sec){ sec=Math.round(sec); return Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0'); }
+function hud(){
+  $('hTime').textContent = fmt(S.elapsed);
+  $('hDist').textContent = (S.dist/1000).toFixed(2);
+  $('hRate').textContent = Math.round(S.rate);
+  $('hPace').textContent = S.pace ? fmt(S.pace) : '--';
+  $('hPow').textContent = S.power;
+  $('hKcal').textContent = S.kcal;
+  $('hVid').textContent = curRate ? '×'+curRate : '--';
+}
+
+function onRower(r){
+  const now = performance.now();
+  if (r.elapsedS !== undefined) {
+    if (S.lastElapsed !== null && r.elapsedS < S.lastElapsed - 2) { newVideo(); S.dist = 0; } // machine reset = new session
+    S.lastElapsed = r.elapsedS; S.elapsed = r.elapsedS;
+  }
+  S.rate = r.strokeRate ?? 0; S.pace = r.paceSecPer500 ?? 0; S.power = r.powerW ?? 0; S.kcal = r.energyKcal ?? S.kcal;
+  const moving = S.rate > 0 && S.pace > 0 && S.pace < 1200;
+  if (moving) S.lastMove = now;
+  if (S.lastT && moving) S.dist += Math.min((now - S.lastT)/1000, 2) * (500 / S.pace);
+  S.lastT = now;
+  applySpeed(moving ? (500 / S.pace) : 0);
+  hud();
+}
+
+// ---------- FTMS Rower Data (0x2AD1) ----------
+function parseRower(dv){
+  let o=0; const f=dv.getUint16(o,true); o+=2; const r={};
+  if(!(f&1)){ r.strokeRate=dv.getUint8(o)/2; o+=1; r.strokeCount=dv.getUint16(o,true); o+=2; }
+  if(f&2){ o+=1; }
+  if(f&4){ o+=3; }
+  if(f&8){ r.paceSecPer500=dv.getUint16(o,true); o+=2; }
+  if(f&16){ o+=2; }
+  if(f&32){ r.powerW=dv.getInt16(o,true); o+=2; }
+  if(f&64){ o+=2; }
+  if(f&128){ o+=2; }
+  if(f&256){ r.energyKcal=dv.getUint16(o,true); o+=5; }
+  if(f&512){ o+=1; }
+  if(f&1024){ o+=1; }
+  if(f&2048){ r.elapsedS=dv.getUint16(o,true); o+=2; }
+  return r;
+}
+$('btnConnect').onclick = async () => {
+  saveSettings();
+  if(!navigator.bluetooth){ msg('Web Bluetooth unavailable: use Chrome on Android over https.'); return; }
+  try{
+    const dev = await navigator.bluetooth.requestDevice({acceptAllDevices:true, optionalServices:[0x1826]});
+    const srv = await dev.gatt.connect();
+    const svc = await srv.getPrimaryService(0x1826);
+    const ch = await svc.getCharacteristic(0x2ad1);
+    await ch.startNotifications();
+    ch.addEventListener('characteristicvaluechanged', e => onRower(parseRower(e.target.value)));
+    dev.addEventListener('gattserverdisconnected', () => msg('Rower disconnected.'));
+    msg('Connected to '+(dev.name||'rower')+'.');
+    $('panel').classList.add('hide');
+    if(!player) newVideo();
+  }catch(e){ msg('Bluetooth error: '+e); }
+};
+
+// ---------- simulator ----------
+let simTimer=null, simStart=0;
+$('sim').onchange = () => {
+  clearInterval(simTimer);
+  if($('sim').checked){
+    saveSettings();
+    simStart=performance.now(); S.dist=0;
+    simTimer=setInterval(()=>{
+      const t=(performance.now()-simStart)/1000;
+      const idle = (Math.floor(t/20)%3)===2; // stop every third 20 s block to test pausing
+      onRower({strokeRate:idle?0:24, paceSecPer500:idle?0:130+10*Math.sin(t/5), powerW:idle?0:150, energyKcal:Math.floor(t/6), elapsedS:Math.floor(t)});
+    },250);
+    $('panel').classList.add('hide');
+    if(!player) newVideo();
+  }
+};
+
+// ---------- YouTube player ----------
+let player=null, apiReady=false, cur=null, curRate=0, seeked=false, wantPlay=false, failed=0;
+
+function loadApi(){
+  return new Promise(res=>{
+    if(window.YT&&YT.Player) return res();
+    window.onYouTubeIframeAPIReady=()=>res();
+    const s=document.createElement('script'); s.src='https://www.youtube.com/iframe_api'; document.head.appendChild(s);
+  });
+}
+
+async function newVideo(){
+  saveSettings();
+  const list=getList();
+  if(!list.length){ msg('Paste at least one YouTube link in the list.'); $('panel').classList.remove('hide'); return; }
+  await loadApi();
+  cur = list[Math.floor(Math.random()*list.length)];
+  seeked=false; curRate=0; wantPlay=false;
+  if(!player){
+    player=new YT.Player('player',{videoId:cur.id,
+      playerVars:{controls:0,disablekb:1,modestbranding:1,rel:0,playsinline:1,mute:1,iv_load_policy:3,fs:0},
+      events:{onReady:e=>{e.target.mute();e.target.playVideo();},onStateChange:onState,onError:onErr}});
+  } else {
+    player.loadVideoById(cur.id); player.mute();
+  }
+}
+$('btnNew').onclick = () => { newVideo(); $('panel').classList.add('hide'); };
+
+function onState(e){
+  // first time the video plays: jump to a random point, then wait for the rower
+  if(e.data===YT.PlayerState.PLAYING && !seeked){
+    seeked=true; failed=0;
+    const d=player.getDuration();
+    if(d>120) player.seekTo(d*(0.05+Math.random()*0.75),true);
+  }
+  if(e.data===YT.PlayerState.ENDED) newVideo();
+  if(e.data===YT.PlayerState.PLAYING && !wantPlay) player.pauseVideo();
+}
+function onErr(e){
+  // 2 invalid id, 5 html5 error, 100 not found, 101/150 embedding not allowed
+  failed++;
+  if(failed>5){ msg('Several videos failed (embedding may be disabled). Check the links.'); $('panel').classList.remove('hide'); return; }
+  newVideo();
+}
+
+function snapRate(r){
+  const av = (player.getAvailablePlaybackRates && player.getAvailablePlaybackRates()) || [0.25,0.5,1,1.5,2];
+  return av.reduce((a,b)=>Math.abs(b-r)<Math.abs(a-r)?b:a);
+}
+function applySpeed(rowMs){
+  if(!player||!player.getPlayerState||!cur) return;
+  if(rowMs<=0){ if(wantPlay){ wantPlay=false; player.pauseVideo(); $('paused').style.display='block'; } return; }
+  const target = snapRate(rowMs*parseFloat($('mult').value||1)/cur.ms);
+  if(target!==curRate){ curRate=target; player.setPlaybackRate(target); }
+  if(!wantPlay){ wantPlay=true; player.playVideo(); $('paused').style.display='none'; }
+}
+// stop the video if the rower goes quiet (no packets for 3 s)
+setInterval(()=>{ if(wantPlay && performance.now()-S.lastMove>3000) applySpeed(0); hud(); }, 1000);
+hud();
+</script>
+</body>
+</html>
