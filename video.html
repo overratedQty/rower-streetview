@@ -44,9 +44,11 @@
 
 <div id="panel">
   <h3>Row through a video</h3>
-  <label>YouTube videos, one per line: <code>link, filming speed in km/h</code> (speed optional, default below).
+  <label>YouTube videos, one per line: <code>link, filming speed in km/h, type</code> (type: walking, rowing or cycling; speed optional, default below). Text after # is a note.
     Pick long, continuous videos with no cuts (walking tours, cycling POV).
     <textarea id="list" placeholder="https://www.youtube.com/watch?v=XXXXXXXXXXX, 5&#10;https://youtu.be/YYYYYYYYYYY, 18"></textarea></label>
+  <label>Video type
+    <select id="genre" style="font-size:16px;padding:8px;width:100%;background:#222;color:#fff;border:1px solid #555;border-radius:6px"><option value="all">All</option><option value="walking">Walking</option><option value="rowing">Rowing</option><option value="cycling">Cycling</option></select></label>
   <label>Default filming speed (km/h): walking about 5, cycling about 15-20
     <input type="number" id="film" value="5" min="1" max="60" step="1"></label>
   <label>Rowing speed multiplier (1 = your real speed; higher makes the video go faster)
@@ -66,15 +68,28 @@
 const $ = id => document.getElementById(id);
 const msg = s => { $('msg').textContent = s; console.log(s); };
 const store = { get:k=>{try{return localStorage.getItem(k)||''}catch(e){return ''}}, set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}} };
-// Starter list (all returned YouTube embed data, so embedding is allowed). Speeds are km/h filming speed.
+// Starter list. Line format: link, filming speed km/h, genre  # comment
+// All of these returned YouTube embed data (embedding allowed). Filming speeds are estimates, except where noted.
 const DEFAULT_LIST = [
-  'https://www.youtube.com/watch?v=9V9VCSs8c1M, 5   # Manhattan day to night, 2 h',
-  'https://www.youtube.com/watch?v=27Pv4Cg4EV4, 5   # Manhattan, 8 h',
-  'https://www.youtube.com/watch?v=P_bbpWu7jMk, 5   # Singapore, 2 h',
-  'https://www.youtube.com/watch?v=uL6z9v7Cf9Y, 5   # Amsterdam, Prowalk Tours',
-  'https://www.youtube.com/watch?v=hUnCa6ZYKQI, 5   # Seaside Heights boardwalk'
+  'https://www.youtube.com/watch?v=9V9VCSs8c1M, 5, walking   # Manhattan day to night, 2 h',
+  'https://www.youtube.com/watch?v=27Pv4Cg4EV4, 5, walking   # Manhattan, 8 h',
+  'https://www.youtube.com/watch?v=P_bbpWu7jMk, 5, walking   # Singapore, 2 h',
+  'https://www.youtube.com/watch?v=uL6z9v7Cf9Y, 5, walking   # Amsterdam, Prowalk Tours',
+  'https://www.youtube.com/watch?v=hUnCa6ZYKQI, 5, walking   # Seaside Heights boardwalk',
+  'https://www.youtube.com/watch?v=cuputGE236A, 14, rowing   # Loch Venachar, 87 min, rower view',
+  'https://www.youtube.com/watch?v=2VUnH_-vQYg, 14, rowing   # Loch Ard circuit, 58 min, rower view',
+  'https://www.youtube.com/watch?v=PerjFwrkZ04, 14, rowing   # Forth and Clyde canal, forward view',
+  'https://www.youtube.com/watch?v=01CU5zQCNPc, 14, rowing   # Loch Lubnaig, rower view',
+  'https://www.youtube.com/watch?v=GnpU9WD_7YI, 14, rowing   # Loch Achray, rower view',
+  'https://www.youtube.com/watch?v=VUO0w5ODUms, 19, cycling  # Tegernsee loop, 60 min, 18-20 km/h per the video',
+  'https://www.youtube.com/watch?v=EbAKskXhlrU, 18, cycling  # Isar source to Mittenwald, 56 min, e-bike',
+  'https://www.youtube.com/watch?v=Pyfy8trRybA, 22, cycling  # Adige path to Lake Garda, 2 h+, fast-paced',
+  'https://www.youtube.com/watch?v=jzvNpBPb9TI, 18, cycling  # Adige Valley, South Tyrol',
+  'https://www.youtube.com/watch?v=LXwF9VU36CE, 18, cycling  # Mincio River to Lake Garda'
 ].join('\n');
-$('list').value = store.get('vlist') || DEFAULT_LIST;
+$('list').value = store.get('vlist2') || DEFAULT_LIST;
+$('genre').value = store.get('vgenre') || 'all';
+$('genre').onchange = () => { store.set('vgenre', $('genre').value); };
 $('film').value = store.get('vfilm') || 5;
 $('mult').value = store.get('vmult') || 1;
 $('menu').onclick = () => $('panel').classList.remove('hide');
@@ -102,16 +117,17 @@ function parseId(s){
   return m ? m[1] : null;
 }
 function getList(){
-  const def = parseFloat($('film').value) || 5;
+  const def = parseFloat($('film').value) || 5, g = $('genre').value;
   return $('list').value.split('\n').map(l=>{
-    const parts = l.split(',');
+    const parts = l.split('#')[0].split(',');
     const id = parseId(parts[0] || '');
     if(!id) return null;
     const kmh = parseFloat(parts[1]) || def;
-    return { id, ms: kmh/3.6 };
-  }).filter(Boolean);
+    const genre = (parts[2] || '').trim().toLowerCase() || 'other';
+    return { id, ms: kmh/3.6, genre };
+  }).filter(v => v && (g === 'all' || v.genre === g));
 }
-function saveSettings(){ store.set('vlist',$('list').value); store.set('vfilm',$('film').value); store.set('vmult',$('mult').value); }
+function saveSettings(){ store.set('vlist2',$('list').value); store.set('vfilm',$('film').value); store.set('vmult',$('mult').value); }
 
 // ---------- rowing state ----------
 const S = { elapsed:0, rate:0, pace:0, power:0, kcal:0, dist:0, lastT:0, lastElapsed:null, lastMove:0,
@@ -223,7 +239,7 @@ function loadApi(){
 async function newVideo(){
   saveSettings();
   const list=getList();
-  if(!list.length){ msg('Paste at least one YouTube link in the list.'); $('panel').classList.remove('hide'); return; }
+  if(!list.length){ msg($('genre').value==='all' ? 'Paste at least one YouTube link in the list.' : 'No videos of this type in the list.'); $('panel').classList.remove('hide'); return; }
   await loadApi();
   cur = list[Math.floor(Math.random()*list.length)];
   seeked=false; curRate=0; wantPlay=false;
@@ -242,7 +258,7 @@ function onState(e){
   if(e.data===YT.PlayerState.PLAYING && !seeked){
     seeked=true; failed=0;
     const d=player.getDuration();
-    if(d>120) player.seekTo(d*(0.05+Math.random()*0.75),true);
+    if(d>2400) player.seekTo(d*(0.05+Math.random()*0.7),true); // short videos start from the beginning
   }
   if(e.data===YT.PlayerState.ENDED) newVideo();
   if(e.data===YT.PlayerState.PLAYING && !wantPlay) player.pauseVideo();
